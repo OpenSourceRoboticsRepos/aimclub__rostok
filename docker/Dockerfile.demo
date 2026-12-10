@@ -1,0 +1,54 @@
+# Replication image for rostok (IROS 2024: "Synergizing Morphological Computation
+# and Generative Design: Automatic Synthesis of Tendon-Driven Grippers").
+#
+# The upstream ./Dockerfile is broken (COPY environment_copy.yml: file not in the
+# repo; it then creates the env from environment.yml, which was never copied).
+# This image builds the upstream environment_no_gui.yml (PyChrono 8 build
+# py310_3292 from the projectchrono channel, Python 3.10.8) with miniforge,
+# i.e. conda-forge only, and installs rostok in development mode.
+#
+# Build (from the repo root):
+#   docker build --network=host -f docker/Dockerfile.demo -t osrr/aimclub__rostok:demo .
+# Run the headless demo (CPU only, ~12 min; part A evaluates library tendon-driven grippers with
+# the paper's virtual experiment + reward on the paper's 3 objects, part B runs the paper's MCTS
+# design search for DEMO_MCTS_MINUTES; prints "[demo] RESULT: PASS|FAIL"):
+#   docker run --rm --name osrr_rostok -e NVIDIA_VISIBLE_DEVICES=void --cpus=3 osrr/aimclub__rostok:demo
+#   options: -e DEMO_MCTS_MINUTES=10 -e DEMO_WORKERS=3 -e DEMO_DESIGNS=get_two_link_three_finger,...
+#            -e DEMO_SRC=/rostok (HEAD code instead of the paper-era copy; fails, see below)
+# Upstream unit tests (HEAD; upstream CI runs only tests/test_graph.py):
+#   docker run --rm -e NVIDIA_VISIBLE_DEVICES=void osrr/aimclub__rostok:demo pytest -q tests/test_graph.py tests/test_ruleset.py
+# Ubuntu 22.04 as upstream: the py310_3292 pychrono _core.so needs glibc >= 2.32
+# (the condaforge/miniforge3 images are Ubuntu 20.04, glibc 2.31).
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates wget libgl1 libglu1-mesa libxext6 libsm6 libxrender1 libxcursor1 libxrandr2 libxi6 libxxf86vm1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN wget -q https://github.com/conda-forge/miniforge/releases/download/24.3.0-0/Miniforge3-24.3.0-0-Linux-x86_64.sh -O /tmp/mf.sh \
+    && bash /tmp/mf.sh -b -p /opt/conda && rm /tmp/mf.sh
+ENV PATH=/opt/conda/bin:$PATH
+
+COPY environment_no_gui.yml /tmp/environment_no_gui.yml
+RUN conda env create -n rostok -f /tmp/environment_no_gui.yml && conda clean -afy
+
+ENV PATH=/opt/conda/envs/rostok/bin:$PATH \
+    MPLBACKEND=Agg \
+    PYTHONUNBUFFERED=1
+
+# Paper-era source (master at f5c5af4, 2024-08-02, the last master commit before IROS 2024).
+# At HEAD (c75ea3a, merge of "builder_update", 2025-01-20) RevolveJointBlueprint lost the
+# offset/radius/... fields that rostok/library/rule_sets/rulset_simple_fingers.py still
+# passes, so every tendon-gripper design (app/, simple_designs) raises TypeError.
+# HEAD's app/tendon_driven_cfg.py also changed the paper config (box 10x smaller, dt 5e-5,
+# grasp/no-contact events 15 s > 4.5 s simulation). The demo therefore runs /rostok_paper.
+ARG PAPER_COMMIT=f5c5af4c931178368007496ab5617df68c9aacfb
+RUN mkdir /rostok_paper && wget -qO- https://github.com/aimclub/rostok/archive/${PAPER_COMMIT}.tar.gz \
+    | tar xz --strip-components=1 -C /rostok_paper
+
+WORKDIR /rostok
+COPY . /rostok
+RUN pip install --no-deps -e . && python -c "import pychrono, rostok; print('pychrono OK', pychrono.ChVectorD(1,2,3))"
+
+CMD ["python", "/rostok/docker/demo.py"]
